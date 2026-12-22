@@ -211,7 +211,7 @@ Pasos del despliegue:
    - **Permisos:** reemplazar la política del rol por
      [`iam/shared-role-permissions-policy.json`](iam/shared-role-permissions-policy.json), que une
      los permisos del sitio y los del contador, sustituyendo `<ACCOUNT_ID>` y `<REGION>`. Ocupa unos
-     4.100 caracteres sin espacios, dentro del límite de IAM. Como alternativa, se puede dejar la
+     4.300 caracteres sin espacios, dentro del límite de IAM. Como alternativa, se puede dejar la
      política del sitio como está y añadir una segunda política con solo los permisos del contador,
      [`iam/permissions-policy.json`](iam/permissions-policy.json).
 
