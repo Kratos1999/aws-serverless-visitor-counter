@@ -39,7 +39,7 @@ flowchart LR
         FN -.->|logs| CW["CloudWatch Logs"]
         ROLE["Rol IAM<br/>mínimo privilegio"] -.-> FN
         CFN["CloudFormation<br/>stack visitor-counter"] -->|crea y gestiona| API
-        DEPLOY["Rol IAM de despliegue"]
+        DEPLOY["Rol IAM de despliegue<br/>(compartido con el sitio)"]
     end
     DEV["Desarrollador"] -->|git push| GH["GitHub Actions"]
     GH -->|"OIDC · AssumeRoleWithWebIdentity"| DEPLOY
@@ -122,7 +122,10 @@ respuesta = tabla.update_item(
 - **Mínimo privilegio**: la Lambda solo puede ejecutar `dynamodb:UpdateItem` sobre su tabla; el
   rol de despliegue solo opera sobre el stack y los recursos del proyecto.
 - **Sin access keys**: GitHub Actions obtiene credenciales temporales con OIDC, limitado a la rama
-  `main` de este repositorio ([`iam/trust-policy.json`](iam/trust-policy.json)).
+  `main` de este repositorio y del repositorio del sitio ([`iam/trust-policy.json`](iam/trust-policy.json)).
+- **Rol compartido**: el despliegue reutiliza el rol `github-aprendeaws-deploy` del proyecto del
+  sitio. Es más simple de mantener, pero desde cualquiera de los dos repositorios se pueden tocar
+  los recursos de ambos proyectos. Un rol por repositorio aislaría mejor cada proyecto.
 - **Rol de despliegue acotado**: solo opera sobre el stack `*-aprendeaws-visitor-counter`, la tabla
   `*-aprendeaws-visitas`, la función, su grupo de logs y su rol de ejecución, y solo puede pasar ese
   rol al servicio Lambda. API Gateway no permite limitar por nombre, así que su permiso abarca las
@@ -140,8 +143,8 @@ respuesta = tabla.update_item(
 │   ├── test_lambda_function.py   # Pruebas de la Lambda (pytest + moto)
 │   └── requirements.txt          # Dependencias de las pruebas
 ├── iam/
-│   ├── trust-policy.json         # Trust policy del rol de despliegue (OIDC)
-│   └── permissions-policy.json   # Permisos de mínimo privilegio del rol de despliegue
+│   ├── trust-policy.json         # Trust policy del rol de despliegue compartido (OIDC, ambos repos)
+│   └── permissions-policy.json   # Segunda política del rol: permisos del contador
 ├── docs/
 │   ├── arquitectura.mmd          # Fuente del diagrama
 │   └── arquitectura.png          # Diagrama de arquitectura
@@ -198,16 +201,22 @@ Pasos del despliegue:
 
 1. Proveedor de identidad OIDC en IAM: URL `https://token.actions.githubusercontent.com`, audiencia
    `sts.amazonaws.com` (el mismo del proyecto del sitio; solo se crea una vez por cuenta).
-2. Rol de IAM de despliegue con la trust policy de [`iam/trust-policy.json`](iam/trust-policy.json)
-   y los permisos de [`iam/permissions-policy.json`](iam/permissions-policy.json), sustituyendo
-   `<ACCOUNT_ID>` y `<REGION>`. El claim `sub` sigue el formato
-   `repo:<owner>@<owner_id>/<repo>@<repo_id>:ref:refs/heads/main`.
+2. El rol de despliegue del sitio, `github-aprendeaws-deploy`, con dos cambios:
+   - **Confianza:** en *IAM → Roles → github-aprendeaws-deploy → Trust relationships → Edit trust
+     policy*, la condición `sub` pasa a ser una lista con la rama `main` de ambos repositorios, como
+     en [`iam/trust-policy.json`](iam/trust-policy.json). Varios valores en la misma clave de
+     `StringEquals` se evalúan como "cualquiera de ellos". El claim `sub` sigue el formato
+     `repo:<owner>@<owner_id>/<repo>@<repo_id>:ref:refs/heads/main`.
+   - **Permisos:** en *Permissions → Add permissions → Create inline policy → JSON*, una segunda
+     política con [`iam/permissions-policy.json`](iam/permissions-policy.json), sustituyendo
+     `<ACCOUNT_ID>` y `<REGION>`, con el nombre `aprendeaws-visitor-counter-deploy`. La política
+     del sitio se queda como está.
 
 **Variables del repositorio** (*Settings → Secrets and variables → Actions → Variables*)
 
 | Variable | Descripción | Valor por defecto |
 |---|---|---|
-| `AWS_ROLE_ARN` | ARN del rol de IAM de despliegue | Obligatoria |
+| `AWS_ROLE_ARN` | ARN del rol de despliegue, `arn:aws:iam::<ACCOUNT_ID>:role/github-aprendeaws-deploy` | Obligatoria |
 | `ENVIRONMENT_ID` | Identificador del entorno; forma parte del nombre del stack y de los recursos | `dev` |
 | `AWS_REGION` | Región de despliegue (la misma del sitio) | `us-east-1` |
 | `ALLOWED_ORIGIN` | Origen que puede leer la API (CORS), sin barra final | Endpoint S3 del sitio con el mismo `ENVIRONMENT_ID` |
@@ -250,6 +259,7 @@ antes de desplegar.
 - [ ] Alarmas de CloudWatch (errores de Lambda, peticiones 5xx) y presupuesto en AWS Budgets.
 - [ ] Al mover el sitio a CloudFront con HTTPS y dominio propio, actualizar `ALLOWED_ORIGIN`.
 - [ ] Límite de permisos (*permissions boundary*) para el rol que crea el pipeline.
+- [ ] Separar el rol de despliegue en uno por repositorio.
 
 ## Proyectos relacionados
 
