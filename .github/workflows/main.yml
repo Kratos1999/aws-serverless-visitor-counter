@@ -1,0 +1,177 @@
+name: CI/CD - Contador de visitas serverless
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# OIDC: GitHub entrega un token que AWS cambia por credenciales temporales del rol
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  # Variables del repositorio (Settings > Secrets and variables > Actions > Variables)
+  ENVIRONMENT_ID: ${{ vars.ENVIRONMENT_ID || 'dev' }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+  # Opcional: si esta vacia se usa el endpoint de sitio web de S3 del proyecto del sitio
+  ALLOWED_ORIGIN: ${{ vars.ALLOWED_ORIGIN }}
+  TEMPLATE_FILE: infra/visitor-counter.yaml
+
+jobs:
+  validate:
+    name: Validar plantilla y Lambda
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Instalar herramientas
+        run: pip install --quiet cfn-lint -r tests/requirements.txt
+
+      - name: Lint de la plantilla CloudFormation
+        run: cfn-lint "$TEMPLATE_FILE"
+
+      - name: Pruebas de la Lambda (pytest + moto)
+        run: python -m pytest -v tests
+
+  deploy:
+    name: Desplegar en AWS
+    needs: validate
+    # Solo se despliega desde main (push o ejecucion manual), nunca desde un PR
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Comprobar configuracion
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ]; then
+            echo "::error::Falta la variable de repositorio AWS_ROLE_ARN con el ARN del rol de IAM."
+            exit 1
+          fi
+
+      - name: Credenciales de AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-${{ github.run_id }}
+
+      - name: Calcular nombres
+        id: names
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          STACK_NAME="${ENVIRONMENT_ID}-aprendeaws-visitor-counter"
+          TABLE_NAME="${ENVIRONMENT_ID}-aprendeaws-visitas"
+          ORIGIN="${ALLOWED_ORIGIN:-http://${ENVIRONMENT_ID}-aprendeaws-website-${ACCOUNT_ID}.s3-website.${AWS_REGION}.amazonaws.com}"
+          ORIGIN="${ORIGIN%/}"
+          echo "stack=$STACK_NAME" >> "$GITHUB_OUTPUT"
+          echo "table=$TABLE_NAME" >> "$GITHUB_OUTPUT"
+          echo "origin=$ORIGIN" >> "$GITHUB_OUTPUT"
+          echo "Stack: $STACK_NAME | Tabla: $TABLE_NAME | Origen CORS: $ORIGIN"
+
+      - name: Validar si los recursos ya existen
+        env:
+          STACK_NAME: ${{ steps.names.outputs.stack }}
+          TABLE_NAME: ${{ steps.names.outputs.table }}
+        run: |
+          if STACK_STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query 'Stacks[0].StackStatus' --output text 2>/tmp/describe.err); then
+            :
+          elif grep -q "does not exist" /tmp/describe.err; then
+            STACK_STATUS="NO_EXISTE"
+          else
+            echo "::error::No se pudo consultar el stack $STACK_NAME: $(cat /tmp/describe.err)"
+            exit 1
+          fi
+
+          if aws dynamodb describe-table --table-name "$TABLE_NAME" >/dev/null 2>/tmp/table.err; then
+            TABLE_EXISTS=true
+          elif grep -q "ResourceNotFoundException" /tmp/table.err; then
+            TABLE_EXISTS=false
+          else
+            echo "::error::No se pudo consultar la tabla $TABLE_NAME: $(cat /tmp/table.err)"
+            exit 1
+          fi
+
+          echo "Stack: $STACK_STATUS | Tabla existe: $TABLE_EXISTS"
+
+          if [ "$STACK_STATUS" = "ROLLBACK_COMPLETE" ]; then
+            echo "::error::El stack $STACK_NAME quedo en ROLLBACK_COMPLETE (fallo la creacion). Revisa los eventos en la consola, borra el stack y vuelve a ejecutar."
+            exit 1
+          fi
+
+          if [ "$STACK_STATUS" = "NO_EXISTE" ] && [ "$TABLE_EXISTS" = "true" ]; then
+            echo "::error::La tabla $TABLE_NAME ya existe pero no la gestiona CloudFormation (por ejemplo, la conservo un stack borrado). Borrala o importala al stack $STACK_NAME."
+            exit 1
+          fi
+
+          if [ "$STACK_STATUS" = "NO_EXISTE" ]; then
+            echo "El stack no existe: se creara."
+          else
+            echo "El stack ya existe: se actualizara si hay cambios."
+          fi
+
+      - name: Crear o actualizar el contador (CloudFormation)
+        env:
+          STACK_NAME: ${{ steps.names.outputs.stack }}
+          ORIGIN: ${{ steps.names.outputs.origin }}
+        run: |
+          # CAPABILITY_NAMED_IAM: la plantilla crea un rol de IAM con nombre propio
+          aws cloudformation deploy \
+            --stack-name "$STACK_NAME" \
+            --template-file "$TEMPLATE_FILE" \
+            --parameter-overrides EnvironmentId="$ENVIRONMENT_ID" AllowedOrigin="$ORIGIN" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset
+
+      - name: Obtener la URL de la API
+        id: api
+        env:
+          STACK_NAME: ${{ steps.names.outputs.stack }}
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='VisitasUrl'].OutputValue" --output text)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Contador publicado en: $URL"
+
+      - name: Prueba de humo (CORS, sin sumar visitas)
+        env:
+          URL: ${{ steps.api.outputs.url }}
+          ORIGIN: ${{ steps.names.outputs.origin }}
+        run: |
+          # El preflight OPTIONS lo responde API Gateway sin invocar la Lambda,
+          # asi que comprueba la API y CORS sin cambiar el contador.
+          for intento in 1 2 3 4 5; do
+            CABECERAS=$(curl -s -o /dev/null -D - -X OPTIONS "$URL" \
+              -H "Origin: $ORIGIN" \
+              -H "Access-Control-Request-Method: POST" || true)
+            if echo "$CABECERAS" | grep -qi "^access-control-allow-origin: $ORIGIN"; then
+              echo "CORS correcto para $ORIGIN"
+              exit 0
+            fi
+            echo "Intento $intento: la API aun no responde con CORS, se reintenta en 5 s..."
+            sleep 5
+          done
+          echo "::error::La API no devolvio access-control-allow-origin para $ORIGIN."
+          echo "$CABECERAS"
+          exit 1
+
+      - name: Resumen
+        env:
+          URL: ${{ steps.api.outputs.url }}
+          ORIGIN: ${{ steps.names.outputs.origin }}
+        run: |
+          {
+            echo "### Contador de visitas desplegado"
+            echo ""
+            echo "- **API_URL para el sitio:** \`$URL\`"
+            echo "- **Origen permitido (CORS):** \`$ORIGIN\`"
+          } >> "$GITHUB_STEP_SUMMARY"

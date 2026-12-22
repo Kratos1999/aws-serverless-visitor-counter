@@ -3,7 +3,7 @@
 ![AWS](https://img.shields.io/badge/AWS-API%20Gateway%20%7C%20Lambda%20%7C%20DynamoDB-FF9900?logo=amazonwebservices&logoColor=white)
 ![IaC](https://img.shields.io/badge/IaC-CloudFormation-blue)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
-![Estado](https://img.shields.io/badge/estado-en%20dise%C3%B1o-lightgrey)
+[![CI/CD](https://github.com/Kratos1999/aws-serverless-visitor-counter/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/Kratos1999/aws-serverless-visitor-counter/actions/workflows/main.yml)
 
 Contador de visitas **serverless** para el sitio de apuntes de AWS Cloud Practitioner del proyecto
 [**aws-serverless-static-website**](https://github.com/Kratos1999/aws-serverless-static-website).
@@ -11,11 +11,9 @@ Cada vez que alguien abre el sitio, el navegador llama a una API en **Amazon API
 función de **AWS Lambda** suma uno al contador guardado en **Amazon DynamoDB** y la página muestra
 el total de visitas.
 
-La infraestructura se definirá como código con **AWS CloudFormation** y se desplegará con
-**GitHub Actions** mediante **OIDC**, siguiendo el mismo patrón del proyecto del sitio estático.
-
-> **Estado:** este repositorio documenta el diseño. El código y la infraestructura se construyen
-> por fases; ver [Próximos pasos](#próximos-pasos).
+La infraestructura está definida como código con **AWS CloudFormation**
+([`infra/visitor-counter.yaml`](infra/visitor-counter.yaml)) y se despliega con **GitHub Actions**
+mediante **OIDC**, siguiendo el mismo patrón del proyecto del sitio estático.
 
 ---
 
@@ -41,7 +39,7 @@ flowchart LR
         FN -.->|logs| CW["CloudWatch Logs"]
         ROLE["Rol IAM<br/>mínimo privilegio"] -.-> FN
         CFN["CloudFormation<br/>stack visitor-counter"] -->|crea y gestiona| API
-        DEPLOY["Rol IAM de despliegue"]
+        DEPLOY["Rol IAM de despliegue<br/>(compartido con el sitio)"]
     end
     DEV["Desarrollador"] -->|git push| GH["GitHub Actions"]
     GH -->|"OIDC · AssumeRoleWithWebIdentity"| DEPLOY
@@ -58,8 +56,8 @@ La fuente del diagrama está en [`docs/arquitectura.mmd`](docs/arquitectura.mmd)
 | **Amazon API Gateway (HTTP API)** | Expone `POST /visitas` por HTTPS, con CORS limitado al dominio del sitio y límites de peticiones (*throttling*). | Las HTTP API son más baratas y simples que las REST API, y traen CORS integrado. |
 | **AWS Lambda** | Ejecuta la lógica: suma uno al contador y devuelve el total en JSON. | Se paga por invocación y no hay servidores que mantener. |
 | **Amazon DynamoDB** | Guarda el contador en un único ítem. | `UpdateItem` con `ADD` es atómico: no se pierden visitas aunque lleguen varias a la vez. |
-| **AWS IAM** | Rol de ejecución de Lambda con permiso solo para `dynamodb:UpdateItem` sobre la tabla, y rol de despliegue para GitHub Actions. | Mínimo privilegio y sin access keys de larga duración. |
-| **Amazon CloudWatch** | Logs de la función y, más adelante, alarmas de errores. | Observabilidad básica sin coste adicional relevante. |
+| **AWS IAM** | Rol de ejecución de Lambda con permiso solo para `dynamodb:UpdateItem` sobre la tabla y para escribir en su grupo de logs, y rol de despliegue para GitHub Actions. | Mínimo privilegio y sin access keys de larga duración. |
+| **Amazon CloudWatch** | Logs de la función con retención de 7 días y, más adelante, alarmas de errores. | Observabilidad básica sin coste adicional relevante. |
 | **AWS CloudFormation** | Define la tabla, la función, la API y los roles en una plantilla. | Infraestructura reproducible y versionada, igual que en el proyecto del sitio. |
 
 ## Flujo de una visita
@@ -124,24 +122,30 @@ respuesta = tabla.update_item(
 - **Mínimo privilegio**: la Lambda solo puede ejecutar `dynamodb:UpdateItem` sobre su tabla; el
   rol de despliegue solo opera sobre el stack y los recursos del proyecto.
 - **Sin access keys**: GitHub Actions obtiene credenciales temporales con OIDC, limitado a la rama
-  `main` de este repositorio.
+  `main` de este repositorio y del repositorio del sitio ([`iam/trust-policy.json`](iam/trust-policy.json)).
+- **Rol compartido**: el despliegue reutiliza el rol `github-aprendeaws-deploy` del proyecto del
+  sitio. Es más simple de mantener, pero desde cualquiera de los dos repositorios se pueden tocar
+  los recursos de ambos proyectos. Un rol por repositorio aislaría mejor cada proyecto.
+- **Rol de despliegue acotado**: solo opera sobre el stack `*-aprendeaws-visitor-counter`, la tabla
+  `*-aprendeaws-visitas`, la función, su grupo de logs y su rol de ejecución, y solo puede pasar ese
+  rol al servicio Lambda. API Gateway no permite limitar por nombre, así que su permiso abarca las
+  HTTP API de la región. Como el rol puede crear un rol de IAM, la confianza OIDC limitada a `main`
+  es lo que impide que otro lo use.
 - **Sin datos personales**: no se guarda IP, cookies ni información del visitante, solo el total.
 
-## Estructura del repositorio (planificada)
+## Estructura del repositorio
 
 ```
 .
-├── backend/
-│   └── lambda_function.py        # Lógica del contador
-├── tests/
-│   └── test_lambda_function.py   # Pruebas unitarias (pytest + moto)
 ├── infra/
-│   └── visitor-counter.yaml      # Plantilla de CloudFormation (DynamoDB, Lambda, API, IAM)
+│   └── visitor-counter.yaml      # Plantilla de CloudFormation (DynamoDB, Lambda y su código, API, IAM, logs)
+├── tests/
+│   ├── test_lambda_function.py   # Pruebas de la Lambda (pytest + moto)
+│   └── requirements.txt          # Dependencias de las pruebas
 ├── iam/
-│   ├── trust-policy.json         # Trust policy del rol de despliegue (OIDC)
-│   └── permissions-policy.json   # Permisos de mínimo privilegio
-├── frontend/
-│   └── contador.js               # Script que se integra en el sitio
+│   ├── trust-policy.json         # Trust policy del rol compartido (OIDC, ambos repos)
+│   ├── permissions-policy.json   # Permisos del contador (como política aparte)
+│   └── shared-role-permissions-policy.json  # Política completa del rol compartido (sitio + contador)
 ├── docs/
 │   ├── arquitectura.mmd          # Fuente del diagrama
 │   └── arquitectura.png          # Diagrama de arquitectura
@@ -149,30 +153,88 @@ respuesta = tabla.update_item(
 └── README.md
 ```
 
-## Despliegue (planificado)
+El código de la Lambda va en línea dentro de la plantilla (`Code.ZipFile`), porque ocupa menos de
+4 KB. Así no hace falta un bucket para subir un `.zip` y la plantilla se despliega sola. Las pruebas
+extraen ese código de la plantilla y lo ejecutan contra un DynamoDB simulado con `moto`.
 
-**Requisitos**
+## Infraestructura (CloudFormation)
 
-1. Cuenta de AWS con el proveedor OIDC de GitHub ya configurado (el mismo del proyecto del sitio).
-2. Rol de IAM de despliegue con los permisos de [`iam/permissions-policy.json`](iam/permissions-policy.json).
-3. Variables del repositorio: `AWS_ROLE_ARN`, `ENVIRONMENT_ID` y `AWS_REGION` (`us-east-2`, la
-   región del sitio).
-
-**Pipeline**
-
-| Job | Cuándo se ejecuta | Qué hará |
+| Recurso | Nombre | Detalle |
 |---|---|---|
-| **Validar** | Pull requests y pushes a `main` | `cfn-lint` sobre la plantilla y `pytest` sobre la Lambda. |
-| **Desplegar** | Pushes a `main` y ejecución manual | Empaqueta la Lambda, ejecuta `aws cloudformation deploy` y publica la URL de la API en el resumen. |
+| Tabla de DynamoDB | `<ENVIRONMENT_ID>-aprendeaws-visitas` | Clave `id` (String), capacidad aprovisionada 1/1. `DeletionPolicy: Retain` para no perder el total si se borra el stack. |
+| Grupo de logs | `/aws/lambda/<ENVIRONMENT_ID>-aprendeaws-visitor-counter` | Retención de 7 días. |
+| Rol de ejecución | `<ENVIRONMENT_ID>-aprendeaws-visitor-counter-lambda-role` | Solo `dynamodb:UpdateItem` en la tabla y escritura en su grupo de logs. |
+| Función Lambda | `<ENVIRONMENT_ID>-aprendeaws-visitor-counter` | Python 3.13, arm64, 128 MB, 3 s. Variables `TABLE_NAME` y `COUNTER_ID`. |
+| HTTP API | `<ENVIRONMENT_ID>-aprendeaws-visitor-counter-api` | Ruta `POST /visitas`, etapa `$default` con auto-deploy, CORS para el origen del sitio y *throttling* de 5 peticiones/s con ráfaga de 10. |
+| Permiso de invocación | — | Solo la ruta `POST /visitas` de esta API puede invocar la función. |
+
+Parámetros principales: `EnvironmentId` y `AllowedOrigin` (los pasa el pipeline). Los límites de
+peticiones, la retención de logs y el `id` del contador tienen valores por defecto.
+
+Salidas del stack: `ApiUrl`, `VisitasUrl` (el endpoint completo para el sitio), `TableName` y
+`FunctionName`.
+
+## Pipeline de CI/CD
+
+Definido en [`.github/workflows/main.yml`](.github/workflows/main.yml).
+
+| Job | Cuándo se ejecuta | Qué hace |
+|---|---|---|
+| **Validar plantilla y Lambda** | Pull requests y pushes a `main` | `cfn-lint` sobre la plantilla y `pytest` sobre el código de la Lambda. |
+| **Desplegar en AWS** | Pushes a `main` y ejecución manual | Despliega el stack y publica la URL de la API en el resumen de la ejecución. |
+
+Pasos del despliegue:
+
+1. Obtiene credenciales temporales asumiendo el rol de IAM por **OIDC**.
+2. Calcula los nombres a partir de `ENVIRONMENT_ID` y el origen de CORS. Si `ALLOWED_ORIGIN` está
+   vacía, usa el endpoint del sitio: `http://<ENVIRONMENT_ID>-aprendeaws-website-<ACCOUNT_ID>.s3-website.<AWS_REGION>.amazonaws.com`.
+3. Comprueba si el stack y la tabla ya existen, y se detiene si la tabla existe fuera de
+   CloudFormation o si el stack quedó en `ROLLBACK_COMPLETE`.
+4. Ejecuta `aws cloudformation deploy` con `CAPABILITY_NAMED_IAM`, porque la plantilla crea un rol
+   con nombre propio.
+5. Hace una prueba de humo con una petición `OPTIONS` (preflight) desde el origen del sitio. API
+   Gateway la responde sin invocar la Lambda, así que comprueba la API y CORS sin sumar visitas.
+6. Publica `VisitasUrl` en el resumen de la ejecución.
+
+## Despliegue en una cuenta propia
+
+**Requisitos en AWS**
+
+1. Proveedor de identidad OIDC en IAM: URL `https://token.actions.githubusercontent.com`, audiencia
+   `sts.amazonaws.com` (el mismo del proyecto del sitio; solo se crea una vez por cuenta).
+2. El rol de despliegue del sitio, `github-aprendeaws-deploy`, con dos cambios:
+   - **Confianza:** en *IAM → Roles → github-aprendeaws-deploy → Trust relationships → Edit trust
+     policy*, la condición `sub` pasa a ser una lista con la rama `main` de ambos repositorios, como
+     en [`iam/trust-policy.json`](iam/trust-policy.json). Varios valores en la misma clave de
+     `StringEquals` se evalúan como "cualquiera de ellos". El claim `sub` sigue el formato
+     `repo:<owner>@<owner_id>/<repo>@<repo_id>:ref:refs/heads/main`.
+   - **Permisos:** reemplazar la política del rol por
+     [`iam/shared-role-permissions-policy.json`](iam/shared-role-permissions-policy.json), que une
+     los permisos del sitio y los del contador, sustituyendo `<ACCOUNT_ID>` y `<REGION>`. Ocupa unos
+     4.100 caracteres sin espacios, dentro del límite de IAM. Como alternativa, se puede dejar la
+     política del sitio como está y añadir una segunda política con solo los permisos del contador,
+     [`iam/permissions-policy.json`](iam/permissions-policy.json).
+
+**Variables del repositorio** (*Settings → Secrets and variables → Actions → Variables*)
+
+| Variable | Descripción | Valor por defecto |
+|---|---|---|
+| `AWS_ROLE_ARN` | ARN del rol de despliegue, `arn:aws:iam::<ACCOUNT_ID>:role/github-aprendeaws-deploy` | Obligatoria |
+| `ENVIRONMENT_ID` | Identificador del entorno; forma parte del nombre del stack y de los recursos | `dev` |
+| `AWS_REGION` | Región de despliegue (la misma del sitio) | `us-east-1` |
+| `ALLOWED_ORIGIN` | Origen que puede leer la API (CORS), sin barra final | Endpoint S3 del sitio con el mismo `ENVIRONMENT_ID` |
+
+No hace falta ningún secreto: OIDC reemplaza las access keys.
+
+Con esto configurado, cada push a `main` despliega el contador. También puede lanzarse manualmente
+desde la pestaña *Actions* con **Run workflow**.
 
 **Integración con el sitio**
 
-1. Copiar la URL de la API que muestra el pipeline.
-2. Añadir el script de `frontend/contador.js` al sitio y configurar esa URL.
-3. Añadir el dominio del sitio a los orígenes permitidos de CORS en la plantilla.
-
-Nombres previstos: stack `<ENVIRONMENT_ID>-aprendeaws-visitor-counter` y tabla
-`<ENVIRONMENT_ID>-aprendeaws-visitas`.
+1. Copiar `VisitasUrl` del resumen de la ejecución (o de las salidas del stack en CloudFormation).
+2. En `aws_cloud_practitioner.html` del repo del sitio, poner esa URL en `const API_URL` y hacer push.
+3. Si el sitio cambia de dominio (por ejemplo, CloudFront con HTTPS), actualizar `ALLOWED_ORIGIN`
+   y volver a ejecutar el pipeline.
 
 ## Costos
 
@@ -181,9 +243,9 @@ Con el tráfico de un sitio de portafolio, el costo esperado es de cero o unos c
 | Servicio | Capa gratuita | Nota |
 |---|---|---|
 | **Lambda** | 1 millón de invocaciones y 400.000 GB-s al mes, siempre gratis. | Cada visita es una invocación corta. |
-| **DynamoDB** | 25 GB de almacenamiento siempre gratis. | En modo *on-demand* se paga por escritura, fracciones de centavo con este volumen. Alternativa: capacidad aprovisionada de 1 RCU y 1 WCU, dentro de la capa gratuita. |
+| **DynamoDB** | 25 GB, 25 RCU y 25 WCU aprovisionadas, siempre gratis. | La tabla usa capacidad aprovisionada de 1 RCU y 1 WCU, dentro de la capa gratuita. |
 | **API Gateway (HTTP API)** | Depende del tipo de cuenta y de su antigüedad. | Fuera de la capa gratuita, alrededor de 1 USD por millón de peticiones. |
-| **CloudWatch Logs** | 5 GB de ingesta al mes. | Se configurará una retención corta de logs. |
+| **CloudWatch Logs** | 5 GB de ingesta al mes. | El grupo de logs guarda solo 7 días. |
 
 Desde julio de 2025 las cuentas nuevas de AWS reciben créditos en lugar de la capa gratuita de
 12 meses, así que conviene confirmar los valores en la
@@ -192,13 +254,15 @@ antes de desplegar.
 
 ## Próximos pasos
 
-- [ ] Plantilla de CloudFormation con DynamoDB, Lambda, HTTP API y roles de IAM.
-- [ ] Función Lambda en Python con pruebas unitarias (`pytest` + `moto`).
-- [ ] Pipeline de GitHub Actions con OIDC: `cfn-lint`, pruebas y despliegue.
-- [ ] Script del contador e integración en el sitio estático.
+- [x] Plantilla de CloudFormation con DynamoDB, Lambda, HTTP API y roles de IAM.
+- [x] Función Lambda en Python con pruebas unitarias (`pytest` + `moto`).
+- [x] Pipeline de GitHub Actions con OIDC: `cfn-lint`, pruebas y despliegue.
+- [x] Script del contador en el sitio estático (contando una visita por sesión con `sessionStorage`).
+- [ ] Poner la URL de la API desplegada en el sitio.
 - [ ] Alarmas de CloudWatch (errores de Lambda, peticiones 5xx) y presupuesto en AWS Budgets.
-- [ ] Contar una visita por sesión del navegador (`sessionStorage`) para no inflar el total al recargar.
-- [ ] Al mover el sitio a CloudFront con HTTPS y dominio propio, actualizar los orígenes de CORS.
+- [ ] Al mover el sitio a CloudFront con HTTPS y dominio propio, actualizar `ALLOWED_ORIGIN`.
+- [ ] Límite de permisos (*permissions boundary*) para el rol que crea el pipeline.
+- [ ] Separar el rol de despliegue en uno por repositorio.
 
 ## Proyectos relacionados
 

@@ -1,0 +1,250 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Contador de visitas serverless para el sitio de apuntes de AWS Cloud Practitioner:
+  tabla de DynamoDB, funcion Lambda (Python 3.13) con rol de minimo privilegio y
+  HTTP API de API Gateway con la ruta POST /visitas, CORS y limites de peticiones.
+  Los recursos se llaman <EnvironmentId>-aprendeaws-*.
+
+Parameters:
+  EnvironmentId:
+    Type: String
+    Description: Identificador del entorno (por ejemplo dev, prd). Forma parte del nombre de cada recurso.
+    AllowedPattern: "^[a-z0-9][a-z0-9-]{0,19}$"
+    ConstraintDescription: Solo minusculas, numeros y guiones (maximo 20 caracteres).
+  AllowedOrigin:
+    Type: String
+    Description: >
+      Origen del sitio que puede leer la respuesta de la API (CORS). Esquema y dominio,
+      sin barra final. Ejemplo http://prd-aprendeaws-website-123456789012.s3-website.us-east-2.amazonaws.com
+    AllowedPattern: "^https?://[a-zA-Z0-9.-]+(:[0-9]+)?$"
+    ConstraintDescription: Debe ser http(s)://dominio, sin ruta ni barra final.
+  CounterId:
+    Type: String
+    Default: aprendeaws-website
+    Description: Valor de la clave id del item que guarda el total de visitas.
+  ThrottlingRateLimit:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Peticiones por segundo sostenidas que acepta la API.
+  ThrottlingBurstLimit:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: Pico maximo de peticiones que acepta la API.
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+    AllowedValues: [1, 3, 5, 7, 14, 30]
+    Description: Dias que se guardan los logs de la Lambda.
+
+Resources:
+  # ---------------------------------------------------------------- DynamoDB
+  VisitsTable:
+    Type: AWS::DynamoDB::Table
+    # Retain: si se borra el stack, la tabla y el total de visitas se conservan
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${EnvironmentId}-aprendeaws-visitas"
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      # 1 RCU y 1 WCU aprovisionadas: dentro de la capa gratuita de DynamoDB
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 1
+        WriteCapacityUnits: 1
+      Tags:
+        - Key: Project
+          Value: aprendeaws-visitor-counter
+        - Key: Environment
+          Value: !Ref EnvironmentId
+
+  # -------------------------------------------------------- CloudWatch Logs
+  CounterLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${EnvironmentId}-aprendeaws-visitor-counter"
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: Project
+          Value: aprendeaws-visitor-counter
+        - Key: Environment
+          Value: !Ref EnvironmentId
+
+  # ------------------------------------------------------- IAM (ejecucion)
+  CounterFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentId}-aprendeaws-visitor-counter-lambda-role"
+      Description: Rol de ejecucion del contador de visitas (solo UpdateItem en su tabla y sus logs).
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "${EnvironmentId}-aprendeaws-visitas-update"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SumarVisitas
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt VisitsTable.Arn
+              - Sid: EscribirSusLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CounterLogGroup.Arn
+      Tags:
+        - Key: Project
+          Value: aprendeaws-visitor-counter
+        - Key: Environment
+          Value: !Ref EnvironmentId
+
+  # ------------------------------------------------------------------ Lambda
+  CounterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${EnvironmentId}-aprendeaws-visitor-counter"
+      Description: Suma una visita en DynamoDB y devuelve el total.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.lambda_handler
+      MemorySize: 128
+      Timeout: 3
+      Role: !GetAtt CounterFunctionRole.Arn
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref CounterLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref VisitsTable
+          COUNTER_ID: !Ref CounterId
+      Code:
+        # Codigo en linea (menos de 4 KB): CloudFormation lo empaqueta como index.py.
+        # tests/test_lambda_function.py lo extrae de aqui y lo prueba con moto.
+        ZipFile: |
+          import json
+          import os
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+          # Se leen una vez, cuando arranca el entorno de ejecucion
+          TABLE_NAME = os.environ["TABLE_NAME"]
+          COUNTER_ID = os.environ.get("COUNTER_ID", "aprendeaws-website")
+
+          tabla = boto3.resource("dynamodb").Table(TABLE_NAME)
+
+
+          def respuesta(status, cuerpo):
+              return {
+                  "statusCode": status,
+                  "headers": {"Content-Type": "application/json"},
+                  "body": json.dumps(cuerpo),
+              }
+
+
+          def lambda_handler(event, context):
+              try:
+                  resultado = tabla.update_item(
+                      Key={"id": COUNTER_ID},
+                      UpdateExpression="ADD visitas :uno",
+                      ExpressionAttributeValues={":uno": 1},
+                      ReturnValues="UPDATED_NEW",
+                  )
+              except ClientError as error:
+                  print(f"No se pudo actualizar el contador: {error}")
+                  return respuesta(500, {"error": "No se pudo actualizar el contador"})
+
+              visitas = int(resultado["Attributes"]["visitas"])
+              return respuesta(200, {"visitas": visitas})
+      Tags:
+        - Key: Project
+          Value: aprendeaws-visitor-counter
+        - Key: Environment
+          Value: !Ref EnvironmentId
+
+  # ------------------------------------------------------ API Gateway (HTTP)
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${EnvironmentId}-aprendeaws-visitor-counter-api"
+      Description: API publica del contador de visitas (POST /visitas).
+      ProtocolType: HTTP
+      # API Gateway responde el preflight (OPTIONS) y anade las cabeceras CORS
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - POST
+        AllowHeaders:
+          - content-type
+        MaxAge: 300
+        AllowCredentials: false
+      Tags:
+        Project: aprendeaws-visitor-counter
+        Environment: !Ref EnvironmentId
+
+  CounterIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt CounterFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  VisitsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /visitas
+      Target: !Sub "integrations/${CounterIntegration}"
+
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      # Throttling: la proteccion real contra abusos (CORS solo lo aplica el navegador)
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ThrottlingRateLimit
+        ThrottlingBurstLimit: !Ref ThrottlingBurstLimit
+      Tags:
+        Project: aprendeaws-visitor-counter
+        Environment: !Ref EnvironmentId
+
+  # Permite que solo esta API (ruta POST /visitas) invoque la funcion
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CounterFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/visitas"
+
+Outputs:
+  ApiUrl:
+    Description: URL base de la HTTP API (Invoke URL)
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+  VisitasUrl:
+    Description: Endpoint completo del contador; es el valor de API_URL en el sitio
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/visitas"
+  TableName:
+    Description: Tabla de DynamoDB con el total de visitas
+    Value: !Ref VisitsTable
+  FunctionName:
+    Description: Funcion Lambda del contador
+    Value: !Ref CounterFunction
