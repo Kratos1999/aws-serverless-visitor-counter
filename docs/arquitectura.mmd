@@ -1,0 +1,12 @@
+%% Arquitectura del contador de visitas serverless
+%% Fuente del diagrama; la imagen docs/arquitectura.png se genera desde este archivo.
+flowchart LR
+    U["👤 Usuario<br/>(navegador)"] -->|"1. Carga la página · HTTP"| SITE[("🪣 Bucket S3<br/>sitio estático")]
+    U -->|"2. POST /visitas · HTTPS"| API["🌐 API Gateway<br/>HTTP API"]
+    subgraph AWS["AWS · us-east-2"]
+        SITE
+        API -->|"3. Invoca"| FN["⚡ Lambda<br/>Python 3.13"]
+        FN -->|"4. Suma 1 (UpdateItem)"| DB[("🗄️ DynamoDB<br/>tabla de visitas")]
+        FN -.->|logs| CW["📈 CloudWatch Logs"]
+        ROLE["🔐 Rol IAM<br/>mínimo privilegio"] -.-> FN
+    end
