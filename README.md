@@ -143,8 +143,9 @@ respuesta = tabla.update_item(
 │   ├── test_lambda_function.py   # Pruebas de la Lambda (pytest + moto)
 │   └── requirements.txt          # Dependencias de las pruebas
 ├── iam/
-│   ├── trust-policy.json         # Trust policy del rol de despliegue compartido (OIDC, ambos repos)
-│   └── permissions-policy.json   # Segunda política del rol: permisos del contador
+│   ├── trust-policy.json         # Trust policy del rol compartido (OIDC, ambos repos)
+│   ├── permissions-policy.json   # Permisos del contador (como política aparte)
+│   └── shared-role-permissions-policy.json  # Política completa del rol compartido (sitio + contador)
 ├── docs/
 │   ├── arquitectura.mmd          # Fuente del diagrama
 │   └── arquitectura.png          # Diagrama de arquitectura
@@ -207,10 +208,12 @@ Pasos del despliegue:
      en [`iam/trust-policy.json`](iam/trust-policy.json). Varios valores en la misma clave de
      `StringEquals` se evalúan como "cualquiera de ellos". El claim `sub` sigue el formato
      `repo:<owner>@<owner_id>/<repo>@<repo_id>:ref:refs/heads/main`.
-   - **Permisos:** en *Permissions → Add permissions → Create inline policy → JSON*, una segunda
-     política con [`iam/permissions-policy.json`](iam/permissions-policy.json), sustituyendo
-     `<ACCOUNT_ID>` y `<REGION>`, con el nombre `aprendeaws-visitor-counter-deploy`. La política
-     del sitio se queda como está.
+   - **Permisos:** reemplazar la política del rol por
+     [`iam/shared-role-permissions-policy.json`](iam/shared-role-permissions-policy.json), que une
+     los permisos del sitio y los del contador, sustituyendo `<ACCOUNT_ID>` y `<REGION>`. Ocupa unos
+     4.100 caracteres sin espacios, dentro del límite de IAM. Como alternativa, se puede dejar la
+     política del sitio como está y añadir una segunda política con solo los permisos del contador,
+     [`iam/permissions-policy.json`](iam/permissions-policy.json).
 
 **Variables del repositorio** (*Settings → Secrets and variables → Actions → Variables*)
 
